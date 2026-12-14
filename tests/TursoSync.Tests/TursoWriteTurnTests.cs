@@ -446,6 +446,11 @@ public class TursoWriteTurnTests
     [DataRow("/* note */ PRAGMA user_version", false)]
     [DataRow("PRAGMA table_info(t)", false)]
     [DataRow("PRAGMA foreign_keys='ON'", true)] // quoted: may be a setter, never explained, a doubt
+    [DataRow("PRAGMA busy_timeout = 5000 /* raise */", false)]
+    [DataRow("PRAGMA busy_timeout = 5000 -- raise", false)]
+    [DataRow("PRAGMA foreign_keys = '--'", true)]
+    [DataRow("PRAGMA foreign_keys /* on */ = 1", true)] // a comment in the middle leaves it unparsed, never explained
+    [DataRow("PRAGMA busy_timeout = 5000 -- raise\n/* and more */;", false)]
     [DataRow("PRAGMA main.foreign_keys = ON", true)]
     [DataRow("-- tuning\nPRAGMA journal_mode=WAL", true)]
     [DataRow("PRAGMA application_id = 7", true)]
@@ -526,11 +531,11 @@ public class TursoWriteTurnTests
         // setter was prepared and the setting then moved on; classifying the setter, as its first step does before it
         // reaches the engine, must leave the setting where the connection put it last. (What the engine's own step
         // then does with a setter prepared before the change is the engine's business: it applies it again.) The
-        // comment keeps the setter off the text answer.
+        // schema prefix keeps the setter off the text answer.
         using var setup = CreateTable();
         var turn = Database().WriteTurn;
         setup.Execute("PRAGMA foreign_keys=OFF");
-        using var setter = setup.Prepare("PRAGMA foreign_keys = 1 /* on */");
+        using var setter = setup.Prepare("PRAGMA main.foreign_keys = 1");
         setup.Execute("PRAGMA foreign_keys=OFF");
         setup.QueryScalar("PRAGMA foreign_keys").Should().Be(0L); // the read is explained once here, then cached
         var explains = turn.ExplainCount;
@@ -568,7 +573,10 @@ public class TursoWriteTurnTests
     }
 
     [TestMethod]
-    public void A_Busy_Timeout_Raised_By_Pragma_Lets_A_Writer_Wait_For_Its_Turn()
+    [DataRow("PRAGMA busy_timeout=5000;")]
+    [DataRow("PRAGMA busy_timeout = 5000 -- raise")]
+    [DataRow("PRAGMA busy_timeout(5000) /* raise */;")]
+    public void A_Busy_Timeout_Raised_By_Pragma_Lets_A_Writer_Wait_For_Its_Turn(string raise)
     {
         using var setup = CreateTable();
         using var a = Connect();
@@ -577,7 +585,7 @@ public class TursoWriteTurnTests
         var queued = WatchQueue(turn);
         var errors = new ConcurrentQueue<Exception>();
 
-        b.Execute("PRAGMA busy_timeout=5000;");
+        b.Execute(raise);
         a.Execute("BEGIN IMMEDIATE");
         a.Execute("INSERT INTO t (v) VALUES ('a')");
         var writerB = Writer(b, "b", errors);

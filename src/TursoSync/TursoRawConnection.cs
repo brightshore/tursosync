@@ -276,7 +276,7 @@ public sealed class TursoRawConnection : IDisposable
     /// </summary>
     private void TrackBusyTimeout(string sql)
     {
-        if (ParsePragma(StatementText(sql), out _, out var name, out var value) != PragmaShape.Argument
+        if (ParsePragma(PragmaText(sql), out _, out var name, out var value) != PragmaShape.Argument
             || !name.Equals("busy_timeout", StringComparison.OrdinalIgnoreCase)
             || !double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var ms))
         {
@@ -289,6 +289,11 @@ public sealed class TursoRawConnection : IDisposable
     /// <summary>True while this connection holds its database's write turn (<see cref="TursoWriteTurn"/>).</summary>
     internal bool HoldsWriteTurn => _holdsTurn;
 
+    /// <summary>False makes this connection write without the turn, as a writer in another process does, so its lock is
+    /// one the turn can't see. A test seam: it is how a test puts a real engine busy in front of another connection's
+    /// step, which the turn otherwise keeps from happening between this process's writers.</summary>
+    internal bool TakesWriteTurn { get; set; } = true;
+
     /// <summary>The write turn this connection takes, or null when it has none.</summary>
     internal TursoWriteTurn? WriteTurn => _writeTurn;
 
@@ -300,7 +305,7 @@ public sealed class TursoRawConnection : IDisposable
     /// </summary>
     internal void EnterTurnFor(TursoRawStatement statement)
     {
-        if (_writeTurn is null || statement.TurnCountedIn == _turnGeneration)
+        if (_writeTurn is null || !TakesWriteTurn || statement.TurnCountedIn == _turnGeneration)
         {
             return;
         }
@@ -435,7 +440,7 @@ public sealed class TursoRawConnection : IDisposable
     internal static bool? ClassifyByText(string sql)
     {
         var text = StatementText(sql);
-        switch (ParsePragma(text, out var schema, out var pragma, out var value))
+        switch (ParsePragma(PragmaText(sql), out var schema, out var pragma, out var value))
         {
             case PragmaShape.NotPragma:
                 break;
@@ -642,6 +647,51 @@ public sealed class TursoRawConnection : IDisposable
         }
 
         return true;
+    }
+
+    /// <summary>A statement's text as a PRAGMA is read, the same for classifying it (<see cref="ClassifyByText"/>) and for
+    /// following its busy timeout (<see cref="TrackBusyTimeout"/>), so the two can't disagree: no leading comments, cut
+    /// at its first trailing one, which the engine skips too. A value quoted around comment characters is cut short
+    /// and no longer plain, so it stays a doubt.</summary>
+    private static ReadOnlySpan<char> PragmaText(string sql) => WithoutTrailingComment(StatementText(sql));
+
+    /// <summary><paramref name="text"/> without the comments at its end. A comment with anything but more comments,
+    /// whitespace or semicolons after it is in the middle, and the text is returned as it is, so a PRAGMA it splits
+    /// stays unparsed rather than losing its argument.</summary>
+    private static ReadOnlySpan<char> WithoutTrailingComment(ReadOnlySpan<char> text)
+    {
+        var block = text.IndexOf("/*");
+        var line = text.IndexOf("--");
+        var first = block < 0 ? line : line < 0 ? block : Math.Min(block, line);
+        if (first < 0)
+        {
+            return text;
+        }
+
+        var rest = text[first..];
+        while (true)
+        {
+            rest = rest.TrimStart().TrimStart(';').TrimStart();
+            if (rest.IsEmpty)
+            {
+                return text[..first].TrimEnd().TrimEnd(';').TrimEnd();
+            }
+
+            if (rest.StartsWith("--"))
+            {
+                var newline = rest.IndexOf('\n');
+                rest = newline < 0 ? [] : rest[(newline + 1)..];
+            }
+            else if (rest.StartsWith("/*"))
+            {
+                var end = rest.IndexOf("*/");
+                rest = end < 0 ? [] : rest[(end + 2)..];
+            }
+            else
+            {
+                return text;
+            }
+        }
     }
 
     /// <summary>The statement's text as the text answers read it: no leading whitespace or comments
