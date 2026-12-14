@@ -1,5 +1,13 @@
 # TursoSync
 
+## 1.9.4
+
+### 🩹 Fixes
+
+- Statements on a synced database no longer fail with "database is locked" while a checkpoint runs, including inside a transaction holding the write lock. They wait for the checkpoint to finish, as they already do for a pull's apply, and a checkpoint waits only for statements already running. This wait isn't limited by the busy timeout. A checkpoint that finds a transaction open can still fail busy, and a stale snapshot still fails at once, so transactions that hit one must still roll back and retry.
+- A BEGIN IMMEDIATE that fails busy no longer leaves its connection stuck in a transaction holding the write lock, which could happen under load and blocked other writers until the connection closed. Disposing a transaction whose rollback fails with no transaction left no longer closes the connection.
+- Writers in one process now take turns on a database, first come, first served, instead of racing for the write lock. Before, a connection writing back to back (a migration's transactions, say) could take the lock again before another connection's busy retry came round, and that other write failed with "database is locked" after its busy timeout even though the lock had been free many times. Now a write waits its turn behind the process's other writers and goes ahead of anything that asked after it, including the previous writer's next write. The wait is bounded by the connection's busy timeout and fails with IsBusy as before, so a write may now wait up to the busy timeout for its turn where it used to retry for the same time. Reads never wait for a turn. Writers in other processes still meet the engine's busy handler as before. Nothing to change in your code.
+
 ## 1.9.3
 ### 🚀 Enhancements
 

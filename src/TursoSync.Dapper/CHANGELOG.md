@@ -1,5 +1,9 @@
 # TursoSync.Dapper
 
+## 1.9.4
+
+No changes in this release.
+
 ## 1.9.3
 
 ## 1.9.2
