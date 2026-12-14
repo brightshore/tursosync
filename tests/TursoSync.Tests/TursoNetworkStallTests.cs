@@ -26,6 +26,11 @@ public class TursoNetworkStallTests
         using var fx = Fixture.Create(remote.BaseUrl);
         using var conn = TursoRawConnection.Open(fx.Db);
         using var holder = TursoRawConnection.Open(fx.Db);
+
+        // The holder stands for a writer the write turn can't see, such as another process: within one process the turn
+        // keeps the contended write below from ever reaching the engine while the holder has the lock, and the busy step
+        // it needs would never come.
+        holder.TakesWriteTurn = false;
         conn.Execute("CREATE TABLE t (x INTEGER PRIMARY KEY)");
         conn.Execute("INSERT INTO t VALUES (1)");
 

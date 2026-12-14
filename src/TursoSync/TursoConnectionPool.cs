@@ -89,6 +89,9 @@ internal static class TursoConnectionPool
             return;
         }
 
+        // The transaction is over (TryEndTransaction), but a statement the caller left undisposed can still count
+        // under the write turn, and an idle connection must not keep every writer waiting.
+        physical.Raw.ReleaseWriteTurn();
         physical.PooledAtMs = Clock();
         queue.Enqueue(physical);
     }

@@ -48,6 +48,10 @@ public sealed partial class TursoSyncDatabase : IDisposable
     /// <summary>See <see cref="_applyGate"/>.</summary>
     internal ReaderWriterLockSlim ApplyGate => _applyGate;
 
+    /// <summary>The write turn this database's connections take in this process, so that its writers go one at a time,
+    /// in the order they asked (<see cref="TursoWriteTurn"/>).</summary>
+    internal TursoWriteTurn WriteTurn { get; } = new();
+
     /// <summary>Runs holding the apply gate exclusively, just before a pull applies its changes. A test seam: holding
     /// it open is how a test makes a statement start while the apply is under way.</summary>
     internal Action? ApplyStarting { get; set; }
