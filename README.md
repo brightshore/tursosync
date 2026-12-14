@@ -144,16 +144,20 @@ is disposed, a failed BEGIN, disposing the connection, closing it back to the po
 wait for one.
 
 The wait for a turn is bounded by the connection's busy timeout, and running out fails the write with `IsBusy`, as
-a busy statement does, so callers see nothing new. It still applies when the connection holding the turn is waiting
+a busy statement does, so callers see nothing new. A `PRAGMA busy_timeout = n` run on the connection changes that
+bound as it changes the engine's, and 0 means a write never waits for its turn. It still applies when the connection holding the turn is waiting
 on the caller: a write on a second connection, made on the thread that holds a transaction open on the first, waits
 out its busy timeout and fails `IsBusy`, as it always has.
 
 Without the turn, a connection writing back to back could take the lock again before another writer's next retry,
 and that writer failed "database is locked" after its busy timeout although the lock had been free many times. The
 engine's own busy handler still covers writers the turn can't see: another process, or a different path to the same
-file (each local database is identified by its full path; an in-memory database, or a local one opened by a `file:` URI, has no turn). Telling a write from a
-read uses the statement's bytecode (`EXPLAIN`), once per distinct SQL text, and a statement whose bytecode can't be
-read is treated as a write.
+file (each local database is identified by its full path, ignoring case on Windows and macOS; an in-memory database,
+or a local one opened by a `file:` URI, has no turn). Telling a write from a read uses the statement's bytecode
+(`EXPLAIN`), once per distinct SQL text, and a statement whose bytecode can't be read is treated as a write. PRAGMAs
+are told apart by their text, since the engine applies a setter while preparing it: `busy_timeout`, `foreign_keys`,
+`query_only` and `cache_size` set to a plain value are reads, and so are a PRAGMA read without an argument and the
+query PRAGMAs such as `table_info(t)`; any other PRAGMA with an argument is treated as a write.
 
 If a failed BEGIN leaves the connection in a transaction and that can't be rolled back either, BEGIN closes the
 connection before rethrowing `IsBusy`, because closing is what releases the write lock. Disposing a transaction whose

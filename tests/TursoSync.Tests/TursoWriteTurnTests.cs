@@ -442,6 +442,13 @@ public class TursoWriteTurnTests
     [DataRow("WITH x AS (SELECT 1) SELECT * FROM x", false)]
     [DataRow("SELECT twice(id) FROM t", false)]
     [DataRow("PRAGMA user_version", false)]
+    [DataRow("PRAGMA main.user_version", false)]
+    [DataRow("/* note */ PRAGMA user_version", false)]
+    [DataRow("PRAGMA table_info(t)", false)]
+    [DataRow("PRAGMA foreign_keys='ON'", true)] // quoted: may be a setter, never explained, a doubt
+    [DataRow("PRAGMA main.foreign_keys = ON", true)]
+    [DataRow("-- tuning\nPRAGMA journal_mode=WAL", true)]
+    [DataRow("PRAGMA application_id = 7", true)]
     [DataRow("PRAGMA busy_timeout=5000;", false)]
     [DataRow("PRAGMA foreign_keys=ON;", false)]
     [DataRow("pragma FOREIGN_KEYS = off", false)]
@@ -510,6 +517,76 @@ public class TursoWriteTurnTests
         Console.WriteLine($"{sql} -> {string.Join(", ", opcodes)}");
         opcodes.Should().NotContain(o => o.StartsWith("Transaction(", StringComparison.Ordinal));
         setup.ExplainWrites(sql).Should().BeFalse("its bytecode is readable and takes no write lock");
+    }
+
+    [TestMethod]
+    public void Classifying_A_Setter_Leaves_The_Setting_As_It_Is()
+    {
+        // The engine applies a PRAGMA setter when it prepares it, so an EXPLAIN of one would apply it again. Here the
+        // setter was prepared and the setting then moved on; classifying the setter, as its first step does before it
+        // reaches the engine, must leave the setting where the connection put it last. (What the engine's own step
+        // then does with a setter prepared before the change is the engine's business: it applies it again.) The
+        // comment keeps the setter off the text answer.
+        using var setup = CreateTable();
+        var turn = Database().WriteTurn;
+        setup.Execute("PRAGMA foreign_keys=OFF");
+        using var setter = setup.Prepare("PRAGMA foreign_keys = 1 /* on */");
+        setup.Execute("PRAGMA foreign_keys=OFF");
+        setup.QueryScalar("PRAGMA foreign_keys").Should().Be(0L); // the read is explained once here, then cached
+        var explains = turn.ExplainCount;
+
+        setup.Writes(setter.Sql).Should().BeTrue("a PRAGMA assignment that may be a setter is a doubt");
+
+        turn.ExplainCount.Should().Be(explains, "a PRAGMA that may be a setter is never explained");
+        setup.QueryScalar("PRAGMA foreign_keys").Should().Be(0L);
+
+        // A comment in front can't hide one either.
+        using var hidden = setup.Prepare("/* on */ PRAGMA foreign_keys = 1");
+        setup.Execute("PRAGMA foreign_keys=OFF");
+        setup.Writes(hidden.Sql).Should().BeFalse("a confirmed setter with a plain value is a read");
+        turn.ExplainCount.Should().Be(explains);
+        setup.QueryScalar("PRAGMA foreign_keys").Should().Be(0L);
+    }
+
+    [TestMethod]
+    public void A_Busy_Timeout_Lowered_By_Pragma_Stops_A_Writer_Waiting_For_Its_Turn()
+    {
+        using var setup = CreateTable();
+        using var a = Connect();
+        using var b = Connect(busyTimeoutMs: 5000);
+        var turn = Database().WriteTurn;
+        var joined = 0;
+        turn.Queued = _ => Interlocked.Increment(ref joined);
+
+        b.Execute("PRAGMA busy_timeout=0");
+        a.Execute("BEGIN IMMEDIATE");
+        var write = () => b.Execute("INSERT INTO t (v) VALUES ('b')");
+
+        write.Should().Throw<TursoException>().Where(ex => ex.IsBusy);
+        joined.Should().Be(0, "a busy timeout of 0 never waits, not even in line");
+        a.Execute("COMMIT");
+    }
+
+    [TestMethod]
+    public void A_Busy_Timeout_Raised_By_Pragma_Lets_A_Writer_Wait_For_Its_Turn()
+    {
+        using var setup = CreateTable();
+        using var a = Connect();
+        using var b = Connect(busyTimeoutMs: -1);
+        var turn = Database().WriteTurn;
+        var queued = WatchQueue(turn);
+        var errors = new ConcurrentQueue<Exception>();
+
+        b.Execute("PRAGMA busy_timeout=5000;");
+        a.Execute("BEGIN IMMEDIATE");
+        a.Execute("INSERT INTO t (v) VALUES ('a')");
+        var writerB = Writer(b, "b", errors);
+        NextQueued(queued).Should().Be(1, "the raised timeout lets it wait in line");
+        a.Execute("COMMIT");
+        Join(writerB);
+
+        errors.Should().BeEmpty();
+        Values(setup).Should().Equal("a", "b");
     }
 
     [TestMethod]
@@ -634,5 +711,32 @@ public class TursoWriteTurnTests
             $"per statement: first-seen classification {firstSeen.Elapsed.TotalMicroseconds / rounds:F1} us, " +
             $"cached {cached.Elapsed.TotalMicroseconds / rounds:F2} us, the statement's own prepare " +
             $"{prepare.Elapsed.TotalMicroseconds / rounds:F1} us");
+    }
+}
+
+/// <summary>How local databases are told apart for their write turns. Needs no native library.</summary>
+[TestClass]
+public class TursoWriteTurnPathTests
+{
+    [TestMethod]
+    public void Spellings_Of_One_Local_Path_Share_A_Turn_Where_The_File_System_Ignores_Case()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "tursosync-turn-path-" + Guid.NewGuid().ToString("n"));
+        var lower = TursoWriteTurn.ForLocalPath(Path.Combine(dir, "store.db"));
+        var upper = TursoWriteTurn.ForLocalPath(Path.Combine(dir, "STORE.db"));
+        var dotted = TursoWriteTurn.ForLocalPath(Path.Combine(dir, ".", "store.db"));
+
+        dotted.Should().BeSameAs(lower);
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+        {
+            upper.Should().BeSameAs(lower);
+        }
+        else
+        {
+            upper.Should().NotBeSameAs(lower);
+        }
+
+        TursoWriteTurn.ForLocalPath(":memory:").Should().BeNull();
+        TursoWriteTurn.ForLocalPath("file:store.db?mode=memory").Should().BeNull();
     }
 }

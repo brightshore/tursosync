@@ -19,8 +19,10 @@ public sealed class TursoRawConnection : IDisposable
     private bool _disposed;
 
     /// <summary>How long a contended prepare may wait for the lock (<see cref="Prepare"/>), and a writer for its
-    /// turn (<see cref="TursoWriteTurn"/>); 0 or less never waits.</summary>
-    private readonly int _busyTimeoutMs;
+    /// turn (<see cref="TursoWriteTurn"/>); 0 or less never waits. Set at open, and moved by a
+    /// <c>PRAGMA busy_timeout</c> this connection prepares, as the engine's own timeout is
+    /// (<see cref="TrackBusyTimeout"/>).</summary>
+    private int _busyTimeoutMs;
 
     /// <summary>This database's write turn, shared by the process's connections to it; null when there is nothing to
     /// share it with (an in-memory database).</summary>
@@ -261,7 +263,27 @@ public sealed class TursoRawConnection : IDisposable
         }
 
         TursoSyncDatabase.Check(status, errorPtr, "prepare_single");
+        TrackBusyTimeout(sql);
         return new TursoRawStatement(stmt, _pump, gate, this, sql);
+    }
+
+    /// <summary>
+    /// Follow a <c>PRAGMA busy_timeout = n</c> (or <c>(n)</c>) this connection has just prepared. The engine applies
+    /// the setter while preparing (<c>update_pragma</c> in core/translate/pragma.rs: the value is truncated to an
+    /// integer and a negative one taken as 0), and its busy handler waits that long from then on, so the driver's own
+    /// waits (a writer's turn, a retried prepare or rollback) follow it too. Applications re-tune each connection
+    /// they rent this way. A value the engine would refuse fails the prepare before this runs.
+    /// </summary>
+    private void TrackBusyTimeout(string sql)
+    {
+        if (ParsePragma(StatementText(sql), out _, out var name, out var value) != PragmaShape.Argument
+            || !name.Equals("busy_timeout", StringComparison.OrdinalIgnoreCase)
+            || !double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var ms))
+        {
+            return;
+        }
+
+        _busyTimeoutMs = (int)Math.Clamp(Math.Truncate(ms), 0, int.MaxValue);
     }
 
     /// <summary>True while this connection holds its database's write turn (<see cref="TursoWriteTurn"/>).</summary>
@@ -412,10 +434,28 @@ public sealed class TursoRawConnection : IDisposable
     /// takes no lock; BEGIN IMMEDIATE and EXCLUSIVE take the write lock. EXPLAIN runs nothing.</summary>
     internal static bool? ClassifyByText(string sql)
     {
-        var text = sql.AsSpan().Trim().TrimEnd(';').TrimEnd();
-        if (IsConnectionSettingPragma(text))
+        var text = StatementText(sql);
+        switch (ParsePragma(text, out var schema, out var pragma, out var value))
         {
-            return false;
+            case PragmaShape.NotPragma:
+                break;
+
+            // query_pragma, which changes no connection state while preparing, so EXPLAIN may compile it; the bytecode
+            // says whether it writes (wal_checkpoint does).
+            case PragmaShape.NoArgument:
+                return null;
+
+            case PragmaShape.Argument when schema.IsEmpty && IsPlainValue(value)
+                && ConnectionSettingPragmas.Contains(pragma.ToString()):
+                return false;
+
+            case PragmaShape.Argument when QueryPragmasWithArgument.Contains(pragma.ToString()):
+                return null;
+
+            // Any other assignment may be a setter, which the engine applies while preparing, so an EXPLAIN would apply
+            // it again, perhaps after the connection has moved on. Never explained: a doubt, so a write.
+            default:
+                return true;
         }
         Span<Range> parts = stackalloc Range[4];
         var count = 0;
@@ -491,56 +531,103 @@ public sealed class TursoRawConnection : IDisposable
     /// connection while the statement is prepared, and returns <c>TransactionMode::None</c>, so the program has no
     /// Transaction opcode. cache_size reads the page size from the header for a negative value, a read. Applications
     /// run the first two on every connection they open or rent, reads included, so these must never cost an EXPLAIN
-    /// or, worse, a turn. Add a PRAGMA only after confirming it the same way; any other stays with EXPLAIN.</summary>
+    /// or, worse, a turn. Add a PRAGMA only after confirming it the same way; any other assignment is a write
+    /// (<see cref="ClassifyByText"/>).</summary>
     private static readonly HashSet<string> ConnectionSettingPragmas = new(StringComparer.OrdinalIgnoreCase)
     {
         "busy_timeout", "foreign_keys", "query_only", "cache_size",
     };
 
-    /// <summary>True for <c>PRAGMA name = value</c> or <c>PRAGMA name(value)</c> with a name in
-    /// <see cref="ConnectionSettingPragmas"/>, no schema prefix, and a plain value (a number or a word).</summary>
-    private static bool IsConnectionSettingPragma(ReadOnlySpan<char> text)
+    /// <summary>PRAGMAs that take an argument and are still queries: the engine sends them to <c>query_pragma</c>, not
+    /// <c>update_pragma</c> (<c>translate_pragma</c> in core/translate/pragma.rs), so preparing one applies nothing and
+    /// EXPLAIN may compile it.</summary>
+    private static readonly HashSet<string> QueryPragmasWithArgument = new(StringComparer.OrdinalIgnoreCase)
     {
+        "index_info", "index_xinfo", "index_list", "foreign_key_list", "table_list", "table_info", "table_xinfo",
+        "integrity_check", "quick_check", "database_list",
+    };
+
+    private enum PragmaShape
+    {
+        NotPragma,
+
+        /// <summary>Starts with PRAGMA but isn't one of the shapes below.</summary>
+        Unparsed,
+
+        /// <summary><c>PRAGMA [schema.]name</c>.</summary>
+        NoArgument,
+
+        /// <summary><c>PRAGMA [schema.]name = value</c> or <c>PRAGMA [schema.]name(value)</c>.</summary>
+        Argument,
+    }
+
+    /// <summary>The shape of a PRAGMA statement, with its schema prefix (empty when none), name and argument.</summary>
+    private static PragmaShape ParsePragma(
+        ReadOnlySpan<char> text, out ReadOnlySpan<char> schema, out ReadOnlySpan<char> name, out ReadOnlySpan<char> value)
+    {
+        schema = name = value = [];
         const string Pragma = "PRAGMA";
         if (text.Length <= Pragma.Length || !text[..Pragma.Length].Equals(Pragma, StringComparison.OrdinalIgnoreCase)
             || !char.IsWhiteSpace(text[Pragma.Length]))
         {
-            return false;
+            return PragmaShape.NotPragma;
         }
 
         var rest = text[Pragma.Length..].TrimStart();
-        var nameLength = 0;
-        while (nameLength < rest.Length && (char.IsAsciiLetterOrDigit(rest[nameLength]) || rest[nameLength] == '_'))
+        var length = IdentifierLength(rest);
+        name = rest[..length];
+        rest = rest[length..];
+        if (rest.StartsWith(".") && !name.IsEmpty)
         {
-            nameLength++;
+            schema = name;
+            rest = rest[1..];
+            length = IdentifierLength(rest);
+            name = rest[..length];
+            rest = rest[length..];
         }
 
-        if (nameLength == 0 || !ConnectionSettingPragmas.Contains(rest[..nameLength].ToString()))
+        if (name.IsEmpty)
         {
-            return false;
+            return PragmaShape.Unparsed;
         }
 
-        rest = rest[nameLength..].TrimStart();
-        ReadOnlySpan<char> value;
-        if (rest.StartsWith("="))
+        rest = rest.Trim();
+        if (rest.IsEmpty)
+        {
+            return PragmaShape.NoArgument;
+        }
+
+        if (rest[0] == '=')
         {
             value = rest[1..].Trim();
         }
-        else if (rest.StartsWith("(") && rest.EndsWith(")"))
+        else if (rest[0] == '(' && rest[^1] == ')')
         {
             value = rest[1..^1].Trim();
         }
         else
         {
-            return false;
+            return PragmaShape.Unparsed;
         }
 
-        if (value.IsEmpty)
+        return value.IsEmpty ? PragmaShape.Unparsed : PragmaShape.Argument;
+    }
+
+    private static int IdentifierLength(ReadOnlySpan<char> text)
+    {
+        var length = 0;
+        while (length < text.Length && (char.IsAsciiLetterOrDigit(text[length]) || text[length] == '_'))
         {
-            return false;
+            length++;
         }
 
-        var start = value[0] is '-' or '+' ? 1 : 0;
+        return length;
+    }
+
+    /// <summary>A number or a bare word, optionally signed: nothing quoted, nothing more.</summary>
+    private static bool IsPlainValue(ReadOnlySpan<char> value)
+    {
+        var start = value.Length > 0 && value[0] is '-' or '+' ? 1 : 0;
         if (start == value.Length)
         {
             return false;
@@ -555,6 +642,34 @@ public sealed class TursoRawConnection : IDisposable
         }
 
         return true;
+    }
+
+    /// <summary>The statement's text as the text answers read it: no leading whitespace or comments
+    /// (<see cref="StripLeadingTrivia"/>), no trailing semicolons.</summary>
+    private static ReadOnlySpan<char> StatementText(string sql) => StripLeadingTrivia(sql).TrimEnd(';').TrimEnd();
+
+    /// <summary><paramref name="sql"/> without the whitespace and comments in front of its first word, so a comment
+    /// can't hide what a statement is. An unterminated block comment leaves nothing.</summary>
+    internal static ReadOnlySpan<char> StripLeadingTrivia(string sql)
+    {
+        var text = sql.AsSpan().Trim();
+        while (true)
+        {
+            if (text.StartsWith("--"))
+            {
+                var newline = text.IndexOf('\n');
+                text = newline < 0 ? [] : text[(newline + 1)..].TrimStart();
+            }
+            else if (text.StartsWith("/*"))
+            {
+                var end = text.IndexOf("*/");
+                text = end < 0 ? [] : text[(end + 2)..].TrimStart();
+            }
+            else
+            {
+                return text;
+            }
+        }
     }
 
     /// <summary>Whether EXPLAIN shows <paramref name="sql"/> taking the write lock (<see cref="Writes"/>), or null when

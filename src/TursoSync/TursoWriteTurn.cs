@@ -30,7 +30,11 @@ namespace Turso.Sync;
 /// </summary>
 internal sealed class TursoWriteTurn
 {
-    private static readonly ConcurrentDictionary<string, TursoWriteTurn> LocalTurns = new(StringComparer.Ordinal);
+    /// <summary>Local turns by full path. Case-insensitive on Windows and macOS, whose file systems are by default, so
+    /// two spellings of one file share a turn; on a case-sensitive volume there, two files differing only in case then
+    /// share one too, which only makes their writers take turns. Ordinal elsewhere.</summary>
+    private static readonly ConcurrentDictionary<string, TursoWriteTurn> LocalTurns = new(
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
     private readonly object _lock = new();
     private readonly LinkedList<Waiter> _queue = new();
