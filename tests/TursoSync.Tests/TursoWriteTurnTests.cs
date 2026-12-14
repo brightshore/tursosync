@@ -38,6 +38,11 @@ public class TursoWriteTurnTests
     {
         TursoConnection.ClearPool();
         _db?.Dispose();
+        if (_dir.Length == 0 || !Directory.Exists(_dir))
+        {
+            return; // Setup stopped before making one (no native library)
+        }
+
         try
         {
             Directory.Delete(_dir, recursive: true);
