@@ -18,18 +18,37 @@ public sealed class TursoRawConnection : IDisposable
     private IntPtr _baseDatabase;
     private bool _disposed;
 
-    /// <summary>How long a contended prepare may wait for the lock (<see cref="Prepare"/>); 0 or less never waits.</summary>
+    /// <summary>How long a contended prepare may wait for the lock (<see cref="Prepare"/>), and a writer for its
+    /// turn (<see cref="TursoWriteTurn"/>); 0 or less never waits.</summary>
     private readonly int _busyTimeoutMs;
+
+    /// <summary>This database's write turn, shared by the process's connections to it; null when there is nothing to
+    /// share it with (an in-memory database).</summary>
+    private readonly TursoWriteTurn? _writeTurn;
+
+    /// <summary>True while this connection holds <see cref="_writeTurn"/>.</summary>
+    private bool _holdsTurn;
+
+    /// <summary>Writes that have stepped under the turn and haven't finished. The turn is kept until there are none
+    /// and the connection is back in autocommit.</summary>
+    private int _turnStatements;
+
+    /// <summary>Moves on each time the turn is released, so a statement counted under an earlier hold is not counted
+    /// off a later one (<see cref="TursoRawStatement.TurnCountedIn"/>; 0 there means not counted).</summary>
+    private int _turnGeneration = 1;
 
     static TursoRawConnection() => TursoNativeLibrary.EnsureResolver();
 
-    private TursoRawConnection(IntPtr connection, TursoSyncDatabase? syncDatabase, IntPtr baseDatabase, Action? pump, int busyTimeoutMs)
+    private TursoRawConnection(
+        IntPtr connection, TursoSyncDatabase? syncDatabase, IntPtr baseDatabase, Action? pump, int busyTimeoutMs,
+        TursoWriteTurn? writeTurn)
     {
         _connection = connection;
         _syncDatabase = syncDatabase;
         _baseDatabase = baseDatabase;
         _pump = pump;
         _busyTimeoutMs = busyTimeoutMs;
+        _writeTurn = writeTurn;
     }
 
     // NOTE — a managed busy-retry was tried here on 2026-08-01 and REVERTED; do not reintroduce it without
@@ -68,6 +87,13 @@ public sealed class TursoRawConnection : IDisposable
     // checkpoint on TursoSyncDatabase.ApplyGate instead, in or out of a transaction. That wait repeats nothing,
     // so it cannot spin: a stale snapshot still fails when its statement runs, with BusySnapshot, at once. The
     // retry above stays for any other busy a prepare may meet.
+    //
+    // Nor do this process's own writers meet each other's busy any more. A statement that will take the write lock
+    // first takes its database's write turn (TursoWriteTurn), first come, first served, and keeps it until it is done
+    // and the connection is back in autocommit; reads take none. That is admission before the first step, like the
+    // ApplyGate wait, not a retry: nothing has run, so nothing is repeated, and a deferred transaction whose snapshot
+    // went stale while it waited still fails with BusySnapshot when its write runs. The busy handler of the first
+    // bullet is now met only for a lock held where the turn can't see it, such as another process.
 
     /// <summary>The owning synced database, or null for a base (local, non-sync) connection.</summary>
     public TursoSyncDatabase? SyncDatabase => _syncDatabase;
@@ -87,7 +113,7 @@ public sealed class TursoRawConnection : IDisposable
         ArgumentNullException.ThrowIfNull(database);
         return new TursoRawConnection(
             database.Connect(busyTimeoutMs), database, IntPtr.Zero, database.ProcessOneIo,
-            busyTimeoutMs == 0 ? 5000 : busyTimeoutMs);
+            busyTimeoutMs == 0 ? 5000 : busyTimeoutMs, database.WriteTurn);
     }
 
     /// <summary>
@@ -120,7 +146,8 @@ public sealed class TursoRawConnection : IDisposable
                 TursoNative.ConnectionSetBusyTimeoutMs(connection, timeout);
             }
 
-            return new TursoRawConnection(connection, null, database, pump: null, timeout);
+            return new TursoRawConnection(
+                connection, null, database, pump: null, timeout, TursoWriteTurn.ForLocalPath(config.Path));
         }
         catch
         {
@@ -234,7 +261,356 @@ public sealed class TursoRawConnection : IDisposable
         }
 
         TursoSyncDatabase.Check(status, errorPtr, "prepare_single");
-        return new TursoRawStatement(stmt, _pump, gate);
+        return new TursoRawStatement(stmt, _pump, gate, this, sql);
+    }
+
+    /// <summary>True while this connection holds its database's write turn (<see cref="TursoWriteTurn"/>).</summary>
+    internal bool HoldsWriteTurn => _holdsTurn;
+
+    /// <summary>The write turn this connection takes, or null when it has none.</summary>
+    internal TursoWriteTurn? WriteTurn => _writeTurn;
+
+    /// <summary>
+    /// Called before each step of <paramref name="statement"/>: when the statement will take the write lock, take the
+    /// write turn first if this connection doesn't hold it yet, waiting in line for up to the busy timeout, and count
+    /// the statement under it, so the turn outlives no write. A read is never counted: one left open across a COMMIT
+    /// holds no lock, and must not keep the turn from the next writer. It takes nothing and waits for nothing.
+    /// </summary>
+    internal void EnterTurnFor(TursoRawStatement statement)
+    {
+        if (_writeTurn is null || statement.TurnCountedIn == _turnGeneration)
+        {
+            return;
+        }
+
+        statement.Writes ??= Writes(statement.Sql);
+        if (statement.Writes != true)
+        {
+            return;
+        }
+
+        if (!_holdsTurn)
+        {
+            _writeTurn.Enter(this, _busyTimeoutMs);
+            _holdsTurn = true;
+        }
+
+        statement.TurnCountedIn = _turnGeneration;
+        _turnStatements++;
+    }
+
+    /// <summary>
+    /// Called when <paramref name="statement"/> is done, reset or disposed: count it off, and give up the turn when no
+    /// statement is left under it and the connection is back in autocommit (a single write finished, or a transaction
+    /// committed or rolled back). A statement that FAILED is counted off only when it is reset or disposed, because a
+    /// failed BEGIN IMMEDIATE can leave the connection in a transaction only once its statement is disposed
+    /// (<see cref="TursoTransaction"/>), and the turn must still be held then.
+    /// </summary>
+    internal void LeaveTurnFor(TursoRawStatement statement)
+    {
+        if (statement.TurnCountedIn != 0)
+        {
+            if (statement.TurnCountedIn == _turnGeneration)
+            {
+                _turnStatements--;
+            }
+
+            statement.TurnCountedIn = 0;
+        }
+
+        if (_holdsTurn && _turnStatements <= 0 && !_disposed && !InTransaction)
+        {
+            ReleaseWriteTurn();
+        }
+    }
+
+    /// <summary>Give up the write turn whatever still counts under it. On dispose, and when the connection goes back
+    /// to the pool, which first rolls back any transaction left open: an idle connection must never keep others
+    /// waiting. A statement left undisposed under it then holds the engine's lock unseen, and the busy handler takes
+    /// over for whoever meets it.</summary>
+    internal void ReleaseWriteTurn()
+    {
+        if (!_holdsTurn)
+        {
+            return;
+        }
+
+        _holdsTurn = false;
+        _turnStatements = 0;
+        _turnGeneration++;
+        _writeTurn!.Exit(this);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="sql"/> takes the write lock. The C API has no read-only query (the engine has one,
+    /// <c>PreparedProgram::is_readonly</c>, but <c>sdk-kit</c> doesn't export it), so this reads the statement's
+    /// bytecode through EXPLAIN. In the engine, the main database's write lock is taken by a <c>Transaction</c>
+    /// opcode asking for write mode (<c>op_transaction</c> in core/vdbe/execute.rs; the other <c>begin_write_tx</c>
+    /// calls are for ephemeral tables and the sync engine's own apply), so a statement is a write when it has one,
+    /// on any database, or one of a few opcodes that take locks of their own (<see cref="WriteOpcodes"/>).
+    ///
+    /// <para>A doubt is a write: an EXPLAIN that fails or returns nothing readable. The EXPLAIN only compiles: its
+    /// rows list the program and run none of it, so it reads no table, starts no transaction, takes no lock and touches
+    /// no snapshot beyond what the statement's own prepare, which has already succeeded, did. Its prepare and steps
+    /// take turns with a checkpoint or pull apply (<see cref="TursoSyncDatabase.ApplyGate"/>) as every native call
+    /// does, and a failure of it is never surfaced: the statement is then treated as a write and not remembered.</para>
+    ///
+    /// <para>Not the engine's read-only flag, even if a later engine exports it: that flag counts any Insert or Delete
+    /// opcode as a write, inserts into ephemeral tables included, so some reads would be made to wait for the turn. The
+    /// question here is narrower, whether the statement takes the write lock, and the Transaction opcode answers
+    /// it.</para>
+    ///
+    /// <para>Answers are remembered per database by SQL text, so a statement seen before costs a lookup (measured on
+    /// macOS arm64: 17 us to explain a first-seen statement, 0.14 us from the cache, against 5 us for its own
+    /// prepare). The answer
+    /// doesn't depend on the schema: a statement either writes by its kind (INSERT, UPDATE, DELETE, REPLACE, DDL, a
+    /// writing PRAGMA, all of which are writes into a table, view or virtual table alike) or doesn't, and SQL that
+    /// doesn't prepare in today's schema never gets this far.</para>
+    /// </summary>
+    internal bool Writes(string sql)
+    {
+        if (ClassifyByText(sql) is { } known)
+        {
+            return known;
+        }
+
+        var turn = _writeTurn!;
+        if (turn.TryGetClassification(sql, out var writes))
+        {
+            return writes;
+        }
+
+        if (ExplainWrites(sql) is not { } explained)
+        {
+            return true;
+        }
+
+        turn.RememberClassification(sql, explained);
+        return explained;
+    }
+
+    /// <summary>The engine's <c>TransactionMode</c> (core/translate/emitter/mod.rs: None, Read, Write, Concurrent), which
+    /// EXPLAIN shows as a Transaction opcode's p2. Only these two are reads: Write and Concurrent take the write lock,
+    /// and a value the engine adds later is a doubt, so a write. The classification tests pin the encoding against the
+    /// native library (they run where it is present, as in the Integration workflow).</summary>
+    private const long TransactionModeNone = 0;
+    private const long TransactionModeRead = 1;
+
+    /// <summary>Opcodes that make a statement a write without a write-mode <c>Transaction</c> in front of them: a
+    /// checkpoint, a journal-mode change, an in-place VACUUM, virtual-table changes and sequence updates. Some always
+    /// come with a <c>Transaction</c> anyway; listing them costs nothing and keeps a doubt a write.</summary>
+    private static readonly HashSet<string> WriteOpcodes = new(StringComparer.Ordinal)
+    {
+        "Checkpoint", "JournalMode", "Vacuum", "VCreate", "VUpdate", "VDestroy", "VRename",
+        "SequenceComputeNext", "SetSequenceCurrval", "SequenceTrackAllocation", "SequenceRegisterAllocation",
+        "SequenceBeginInnerTx", "SequenceCommitInnerTx", "AddSequence", "DropSequence",
+    };
+
+    /// <summary>The answer for statements that need no EXPLAIN, or null. COMMIT, END and ROLLBACK take no turn: one
+    /// that ends a transaction which wrote runs under the turn already, and one that ends a transaction which only read
+    /// writes nothing (a COMMIT's change-capture record is written only after the transaction wrote). A deferred BEGIN
+    /// takes no lock; BEGIN IMMEDIATE and EXCLUSIVE take the write lock. EXPLAIN runs nothing.</summary>
+    internal static bool? ClassifyByText(string sql)
+    {
+        var text = sql.AsSpan().Trim().TrimEnd(';').TrimEnd();
+        if (IsConnectionSettingPragma(text))
+        {
+            return false;
+        }
+        Span<Range> parts = stackalloc Range[4];
+        var count = 0;
+        for (var i = 0; i < text.Length;)
+        {
+            if (char.IsWhiteSpace(text[i]))
+            {
+                i++;
+                continue;
+            }
+
+            var start = i;
+            while (i < text.Length && !char.IsWhiteSpace(text[i]))
+            {
+                i++;
+            }
+
+            if (count == parts.Length)
+            {
+                count++; // more words than any statement answered here has
+                break;
+            }
+
+            parts[count++] = start..i;
+        }
+
+        if (count == 0)
+        {
+            return null;
+        }
+
+        var first = text[parts[0]];
+        if (first.Equals("EXPLAIN", StringComparison.OrdinalIgnoreCase) && count > 1)
+        {
+            return false;
+        }
+
+        if (count > 3)
+        {
+            return null;
+        }
+
+        if ((count == 1 || count == 2 && text[parts[1]].Equals("TRANSACTION", StringComparison.OrdinalIgnoreCase))
+            && (first.Equals("COMMIT", StringComparison.OrdinalIgnoreCase)
+                || first.Equals("END", StringComparison.OrdinalIgnoreCase)
+                || first.Equals("ROLLBACK", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        if (!first.Equals("BEGIN", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var mode = count > 1 ? text[parts[1]] : [];
+        var tail = count > 2 ? text[parts[2]] : [];
+        if (!tail.IsEmpty && !tail.Equals("TRANSACTION", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return mode.IsEmpty || mode.Equals("DEFERRED", StringComparison.OrdinalIgnoreCase)
+            || mode.Equals("TRANSACTION", StringComparison.OrdinalIgnoreCase) && tail.IsEmpty
+            ? false
+            : mode.Equals("IMMEDIATE", StringComparison.OrdinalIgnoreCase) || mode.Equals("EXCLUSIVE", StringComparison.OrdinalIgnoreCase)
+                ? true
+                : null;
+    }
+
+    /// <summary>PRAGMAs whose assignment changes only this connection's own state, so it takes no lock. Each was
+    /// confirmed in the engine source (<c>update_pragma</c> in core/translate/pragma.rs): the setter is applied to the
+    /// connection while the statement is prepared, and returns <c>TransactionMode::None</c>, so the program has no
+    /// Transaction opcode. cache_size reads the page size from the header for a negative value, a read. Applications
+    /// run the first two on every connection they open or rent, reads included, so these must never cost an EXPLAIN
+    /// or, worse, a turn. Add a PRAGMA only after confirming it the same way; any other stays with EXPLAIN.</summary>
+    private static readonly HashSet<string> ConnectionSettingPragmas = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "busy_timeout", "foreign_keys", "query_only", "cache_size",
+    };
+
+    /// <summary>True for <c>PRAGMA name = value</c> or <c>PRAGMA name(value)</c> with a name in
+    /// <see cref="ConnectionSettingPragmas"/>, no schema prefix, and a plain value (a number or a word).</summary>
+    private static bool IsConnectionSettingPragma(ReadOnlySpan<char> text)
+    {
+        const string Pragma = "PRAGMA";
+        if (text.Length <= Pragma.Length || !text[..Pragma.Length].Equals(Pragma, StringComparison.OrdinalIgnoreCase)
+            || !char.IsWhiteSpace(text[Pragma.Length]))
+        {
+            return false;
+        }
+
+        var rest = text[Pragma.Length..].TrimStart();
+        var nameLength = 0;
+        while (nameLength < rest.Length && (char.IsAsciiLetterOrDigit(rest[nameLength]) || rest[nameLength] == '_'))
+        {
+            nameLength++;
+        }
+
+        if (nameLength == 0 || !ConnectionSettingPragmas.Contains(rest[..nameLength].ToString()))
+        {
+            return false;
+        }
+
+        rest = rest[nameLength..].TrimStart();
+        ReadOnlySpan<char> value;
+        if (rest.StartsWith("="))
+        {
+            value = rest[1..].Trim();
+        }
+        else if (rest.StartsWith("(") && rest.EndsWith(")"))
+        {
+            value = rest[1..^1].Trim();
+        }
+        else
+        {
+            return false;
+        }
+
+        if (value.IsEmpty)
+        {
+            return false;
+        }
+
+        var start = value[0] is '-' or '+' ? 1 : 0;
+        if (start == value.Length)
+        {
+            return false;
+        }
+
+        foreach (var c in value[start..])
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c != '_' && c != '.')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether EXPLAIN shows <paramref name="sql"/> taking the write lock (<see cref="Writes"/>), or null when
+    /// it can't say.</summary>
+    internal bool? ExplainWrites(string sql)
+    {
+        _writeTurn!.CountExplain();
+        var gate = _syncDatabase?.ApplyGate;
+        try
+        {
+            TursoStatus status;
+            IntPtr stmt, errorPtr;
+            ApplyGateHolds.Enter(gate);
+            try
+            {
+                status = TursoNative.ConnectionPrepareSingle(_connection, "EXPLAIN " + sql, out stmt, out errorPtr);
+            }
+            finally
+            {
+                ApplyGateHolds.Exit(gate);
+            }
+
+            TursoSyncDatabase.Check(status, errorPtr, "prepare_single");
+
+            // No owner: the EXPLAIN takes no turn of its own.
+            using var explain = new TursoRawStatement(stmt, _pump, gate);
+            if (explain.ColumnCount < 4 || !explain.ColumnName(1).Equals("opcode", StringComparison.OrdinalIgnoreCase)
+                || !explain.ColumnName(3).Equals("p2", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var any = false;
+            var writes = false;
+            while (explain.Step())
+            {
+                any = true;
+                var opcode = explain.GetValue(1) as string;
+                if (opcode is null)
+                {
+                    return null;
+                }
+
+                if (opcode == "Transaction" ? explain.GetValue(3) is not (TransactionModeNone or TransactionModeRead)
+                    : WriteOpcodes.Contains(opcode))
+                {
+                    writes = true;
+                }
+            }
+
+            return any ? writes : null;
+        }
+        catch (TursoException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Execute non-query SQL and return rows affected.</summary>
@@ -345,6 +721,9 @@ public sealed class TursoRawConnection : IDisposable
             TursoNative.ConnectionDeinit(_connection);
             _connection = IntPtr.Zero;
         }
+
+        // After the close, which has rolled back whatever the connection held, so the next writer finds the lock free.
+        ReleaseWriteTurn();
 
         // A base (local) connection owns its database handle; a synced connection's database is owned and
         // disposed by its TursoSyncDatabase.
@@ -458,15 +837,31 @@ public sealed class TursoRawStatement : IDisposable
 {
     private readonly Action? _pump;
     private readonly ReaderWriterLockSlim? _applyGate;
+    private readonly TursoRawConnection? _owner;
     private IntPtr _statement;
     private bool _disposed;
 
-    internal TursoRawStatement(IntPtr statement, Action? pump, ReaderWriterLockSlim? applyGate = null)
+    internal TursoRawStatement(
+        IntPtr statement, Action? pump, ReaderWriterLockSlim? applyGate = null, TursoRawConnection? owner = null,
+        string sql = "")
     {
         _statement = statement;
         _pump = pump;
         _applyGate = applyGate;
+        _owner = owner;
+        Sql = sql;
     }
+
+    /// <summary>The SQL this was prepared from.</summary>
+    internal string Sql { get; }
+
+    /// <summary>Whether this statement takes the write lock, once its connection has asked
+    /// (<see cref="TursoRawConnection.EnterTurnFor"/>).</summary>
+    internal bool? Writes { get; set; }
+
+    /// <summary>The connection's turn generation this statement is counted under, or 0 when it isn't
+    /// (<see cref="TursoRawConnection.EnterTurnFor"/>).</summary>
+    internal int TurnCountedIn { get; set; }
 
     /// <summary>The statement's own IO after a step answered <c>Io</c>: the step's continuation, so it takes turns
     /// with a pull's apply exactly as the step does. The sync pump before it holds nothing.</summary>
@@ -501,6 +896,9 @@ public sealed class TursoRawStatement : IDisposable
     public bool Step()
     {
         ThrowIfDisposed();
+
+        // Before the first native call, and holding no apply gate (TursoWriteTurn says why that order matters).
+        _owner?.EnterTurnFor(this);
         while (true)
         {
             var status = StepOnce(out var errorPtr);
@@ -511,6 +909,7 @@ public sealed class TursoRawStatement : IDisposable
                     return true;
                 case TursoStatus.Done:
                     FreeIf(errorPtr);
+                    _owner?.LeaveTurnFor(this);
                     return false;
                 case TursoStatus.Io:
                     FreeIf(errorPtr);
@@ -532,6 +931,7 @@ public sealed class TursoRawStatement : IDisposable
     {
         ThrowIfDisposed();
         var status = TursoNative.StatementReset(_statement, out var errorPtr);
+        _owner?.LeaveTurnFor(this);
         TursoSyncDatabase.Check(status, errorPtr, "statement_reset");
     }
 
@@ -668,6 +1068,9 @@ public sealed class TursoRawStatement : IDisposable
             TursoNative.StatementDeinit(_statement);
             _statement = IntPtr.Zero;
         }
+
+        // After the finalize, which ends an autocommit write the statement left unfinished.
+        _owner?.LeaveTurnFor(this);
     }
 
     private TursoStatus BindBytes(nuint position, byte[] bytes, bool isText)

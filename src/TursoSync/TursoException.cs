@@ -117,6 +117,10 @@ public class TursoException : Exception
     /// Inside a transaction a contended <c>prepare</c> still surfaces here immediately, whatever the timeout
     /// (measured in <c>TursoBusyTimeoutTests</c>). A checkpoint or pull apply in progress on the same database is
     /// not contention of this kind: statements wait for it first, in or out of a transaction.</para>
+    ///
+    /// <para>Writers of the same process don't race for the lock: a write first waits its turn behind the process's
+    /// other writers, first come, first served, and fails with this once it has waited the busy timeout out. The
+    /// engine's busy handler applies on top of that, to a lock held by another process.</para>
     /// </summary>
     public bool IsBusy => Kind is TursoErrorKind.Busy;
 
